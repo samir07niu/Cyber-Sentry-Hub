@@ -8,16 +8,28 @@ from flask import Flask, render_template, request, redirect, session, url_for
 import sqlite3
 import socket
 import os
-import random
+import secrets as py_secrets
 import string
+from cryptography.fernet import Fernet, InvalidToken
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
 
-# [SECURITY NOTE]: In a production environment, use Environment Variables for keys.
-# Hardcoded here for local demonstration purposes only.
-app.secret_key = "SUPER_SECRET_KEY_SHHH" 
+# Session key: set SENTRY_SECRET_KEY in the environment for real use.
+# Without it a fresh random key is made at every start, so a restart logs everyone out.
+app.secret_key = os.environ.get("SENTRY_SECRET_KEY") or py_secrets.token_hex(32)
 DB_NAME = "cyber_sentry.db"
+KEY_FILE = "vault.key"
+
+def _vault_cipher():
+    """Fernet cipher for vault passwords, keyed by a local key file.
+    shortcut: the key file sits beside the database, so a leak of both files together still exposes the vault; upgrade by deriving the key from each user's login password."""
+    if not os.path.exists(KEY_FILE):
+        with open(KEY_FILE, "wb") as f:
+            f.write(Fernet.generate_key())
+        os.chmod(KEY_FILE, 0o600)
+    with open(KEY_FILE, "rb") as f:
+        return Fernet(f.read().strip())
 
 # --- DATABASE INITIALIZATION ---
 def init_db():
@@ -116,15 +128,23 @@ def vault():
         website = request.form.get('website')
         password = request.form.get('password')
         
-        # Storing secret linked to specific UserID
+        # Encrypt before storing: the database alone must reveal nothing
+        password = _vault_cipher().encrypt(password.encode()).decode()
         c.execute("INSERT INTO secrets (user_id, website, password) VALUES (?, ?, ?)", (user_id, website, password))
         conn.commit()
         return redirect('/vault')
 
-    # Fetching only user-specific data
+    # Fetching only user-specific data, decrypted for display
     c.execute("SELECT website, password FROM secrets WHERE user_id=?", (user_id,))
-    secrets = c.fetchall()
+    rows = c.fetchall()
     conn.close()
+    cipher = _vault_cipher()
+    secrets = []
+    for website, stored in rows:
+        try:
+            secrets.append((website, cipher.decrypt(stored.encode()).decode()))
+        except InvalidToken:
+            secrets.append((website, "(saved before encryption - re-save it to protect it)"))
     
     return render_template('vault.html', secrets=secrets)
 
@@ -139,7 +159,7 @@ def get_ip():
 @app.route('/generate')
 def generate_pass():
     chars = string.ascii_letters + string.digits + "!@#$%^&*"
-    strong_pass = "".join(random.choice(chars) for i in range(16))
+    strong_pass = "".join(py_secrets.choice(chars) for i in range(16))
     return f"<body style='background:black;color:lime;font-family:courier;text-align:center;margin-top:100px;'><h1>🔑 KEY: {strong_pass}</h1><br><a href='/vault' style='color:white;'>Copy & Go to Vault</a></body>"
 
 @app.route('/about')
@@ -147,5 +167,6 @@ def about():
     return render_template('about.html')
 
 if __name__ == '__main__':
-    # Running on 0.0.0.0 to expose to local network
-    app.run(debug=True, host='0.0.0.0')
+    # Local only by default, debugger off. To share on your own LAN deliberately,
+    # run it yourself with an explicit host flag - never with debug on.
+    app.run(debug=False, host='127.0.0.1')
